@@ -968,6 +968,38 @@ BOOL WINAPI GetFileVersionInfoExW( DWORD flags, LPCWSTR filename, DWORD ignored,
 }
 
 /***********************************************************************
+ *           read_file_version_info         [internal]
+ *
+ * Returns the 32-bit version info block of a PE file in the layout GetFileVersionInfoExW produces,
+ * reading it with file reads only: loading the file as an image resource maps it, which is slow
+ * for large executables in processes where other code hooks image mappings.
+ * The block must be freed with HeapFree.
+ */
+void *read_file_version_info( const WCHAR *filename )
+{
+    static const char signature[4] = "FE2X";
+    VS_VERSION_INFO_STRUCT32 *vvis = NULL;
+    DWORD len, offset;
+    HANDLE handle;
+
+    handle = CreateFileW( filename, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0 );
+    if (handle == INVALID_HANDLE_VALUE) return NULL;
+    if (find_version_resource( handle, &len, &offset, 0 ) == IMAGE_NT_SIGNATURE
+            && len >= sizeof(*vvis) && (vvis = HeapAlloc( GetProcessHeap(), 0, len * 2 + sizeof(signature) )))
+    {
+        if (read_data( handle, offset, vvis, len ) != len || vvis->wLength < sizeof(*vvis) || vvis->wLength > len)
+        {
+            HeapFree( GetProcessHeap(), 0, vvis );
+            vvis = NULL;
+        }
+        else memcpy( (char *)vvis + vvis->wLength, signature, sizeof(signature) );
+    }
+    CloseHandle( handle );
+    return vvis;
+}
+
+
+/***********************************************************************
  *           GetFileVersionInfoExA           (kernelbase.@)
  */
 BOOL WINAPI GetFileVersionInfoExA( DWORD flags, LPCSTR filename, DWORD handle, DWORD datasize, LPVOID data )

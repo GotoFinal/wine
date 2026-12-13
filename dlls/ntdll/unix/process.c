@@ -401,14 +401,61 @@ static BOOL is_unix_console_handle( HANDLE handle )
 }
 
 
+static pthread_mutex_t spawned_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pid_t *spawned_pids;
+static unsigned int spawned_count, spawned_capacity;
+
+/* spawned loaders are our own children, so the ones that have exited must be reaped */
+static void reap_spawned_processes( pid_t new_pid )
+{
+    unsigned int i = 0;
+    pid_t ret;
+
+    pthread_mutex_lock( &spawned_mutex );
+    while (i < spawned_count)
+    {
+        do ret = waitpid( spawned_pids[i], NULL, WNOHANG );
+        while (ret == -1 && errno == EINTR);
+
+        if (!ret) i++;
+        else spawned_pids[i] = spawned_pids[--spawned_count];
+    }
+    if (spawned_count == spawned_capacity)
+    {
+        unsigned int capacity = max( 16, spawned_capacity * 2 );
+        pid_t *pids = realloc( spawned_pids, capacity * sizeof(*pids) );
+
+        if (pids)
+        {
+            spawned_pids = pids;
+            spawned_capacity = capacity;
+        }
+    }
+    if (spawned_count < spawned_capacity) spawned_pids[spawned_count++] = new_pid;
+    pthread_mutex_unlock( &spawned_mutex );
+}
+
+static void add_stdio_actions( posix_spawn_file_actions_t *actions, int stdin_fd, int stdout_fd )
+{
+    if (stdin_fd == -1) posix_spawn_file_actions_addopen( actions, 0, "/dev/null", O_RDWR, 0 );
+    else if (stdin_fd != 0) posix_spawn_file_actions_adddup2( actions, stdin_fd, 0 );
+
+    if (stdout_fd == -1) posix_spawn_file_actions_addopen( actions, 1, "/dev/null", O_RDWR, 0 );
+    else if (stdout_fd != 1) posix_spawn_file_actions_adddup2( actions, stdout_fd, 1 );
+}
+
 /***********************************************************************
  *           spawn_process
  */
 static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int socketfd,
                                int unixdir, char *winedebug, const struct pe_image_info *pe_info )
 {
-    NTSTATUS status = STATUS_SUCCESS;
+    NTSTATUS status;
     int stdin_fd = -1, stdout_fd = -1;
+    short flags = POSIX_SPAWN_SETSIGDEF;
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    sigset_t default_signals;
     pid_t pid;
     char **argv;
 
@@ -420,48 +467,40 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
         isatty(1) && is_unix_console_handle( params->hStdOutput ))
         stdout_fd = 1;
 
-    if (!(pid = fork()))  /* child */
+    posix_spawn_file_actions_init( &actions );
+    if ((peb->ProcessParameters && params->ProcessGroupId != peb->ProcessParameters->ProcessGroupId) ||
+        params->ConsoleHandle == CONSOLE_HANDLE_ALLOC ||
+        params->ConsoleHandle == CONSOLE_HANDLE_ALLOC_NO_WINDOW ||
+        params->ConsoleHandle == NULL)
     {
-        if (!(pid = fork()))  /* grandchild */
-        {
-            if ((peb->ProcessParameters && params->ProcessGroupId != peb->ProcessParameters->ProcessGroupId) ||
-                params->ConsoleHandle == CONSOLE_HANDLE_ALLOC ||
-                params->ConsoleHandle == CONSOLE_HANDLE_ALLOC_NO_WINDOW ||
-                params->ConsoleHandle == NULL)
-            {
-                setsid();
-                set_stdio_fd( -1, -1 );  /* close stdin and stdout */
-            }
-            else set_stdio_fd( stdin_fd, stdout_fd );
-
-            if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
-            if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
-
-            if (winedebug) putenv( winedebug );
-            if (unixdir != -1)
-            {
-                fchdir( unixdir );
-                close( unixdir );
-            }
-            argv = build_argv( &params->CommandLine, 2 );
-
-            exec_wineloader( argv, socketfd, pe_info );
-            _exit(1);
-        }
-
-        _exit(pid == -1);
+        flags |= POSIX_SPAWN_SETSID;
+        add_stdio_actions( &actions, -1, -1 );
+    }
+    else add_stdio_actions( &actions, stdin_fd, stdout_fd );
+    if (stdin_fd != -1 && stdin_fd != 0) posix_spawn_file_actions_addclose( &actions, stdin_fd );
+    if (stdout_fd != -1 && stdout_fd != 1) posix_spawn_file_actions_addclose( &actions, stdout_fd );
+    if (unixdir != -1)
+    {
+        posix_spawn_file_actions_addfchdir_np( &actions, unixdir );
+        posix_spawn_file_actions_addclose( &actions, unixdir );
     }
 
-    if (pid != -1)
+    sigemptyset( &default_signals );
+    sigaddset( &default_signals, SIGPIPE );
+    posix_spawnattr_init( &attr );
+    posix_spawnattr_setsigdefault( &attr, &default_signals );
+    posix_spawnattr_setflags( &attr, flags );
+
+    if ((argv = build_argv( &params->CommandLine, 2 )))
     {
-        /* reap child */
-        pid_t wret;
-        do {
-            wret = waitpid(pid, NULL, 0);
-        } while (wret < 0 && errno == EINTR);
+        status = spawn_wineloader( &pid, argv, socketfd, pe_info, &actions, &attr, winedebug );
+        if (!status) reap_spawned_processes( pid );
+        free( argv );
     }
     else status = STATUS_NO_MEMORY;
 
+    posix_spawnattr_destroy( &attr );
+    posix_spawn_file_actions_destroy( &actions );
     if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
     if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
     return status;

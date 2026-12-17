@@ -1,3 +1,18 @@
+Disclaimer: This fork is part of my Linux/VR setup to make it usable compared to my old Windows setup. Most fixes are designed to only work for me and my setup and to integrate with my other forks. Use at your own risk and expect it to not work for your needs. A lot of code is AI slop mess. My goal is to clean it up, commit by commit, and push upstream so that hopefully one day I don't need to have half of KDE and the VR stack forked just to make the system usable.  
+My setup: Fedora, KDE, Nvidia. VR: BSB2. Mostly default setups.  
+You can find full details on my current VR setup here: https://github.com/GotoFinal/linux-vr-setup
+
+Based on SpookySkeletons' `rtsp-11.0-20260609-4` branch (https://github.com/SpookySkeletons/wine), the Wine of Proton-GE-RTSP. I use this only for VRC
+
+## List of changes
+
+Both fix the same problem: VRChat froze for a moment every time a video player resolved a URL due to yt-dlp.exe being started.
+
+- **Start new processes with `posix_spawn()` instead of `fork()`.** forking while not super expensive still need to copy the page tables of the whole process, this is often A LOT for big games that consume all your ram. This improved the stall by around 250-300ms. 
+- **Read the product name of a new process without mapping its image.** `CreateProcess` looks up the product name (EAC workarounds?? not sure) through the version info API, which maps the whole file twice. That would be fine normally, but it seems to also trigger EAC checks, that do god knows what and stall the thread for another 150ms. So now we just read the file manually.
+
+---
+
 ## INTRODUCTION
 
 Wine is a program which allows running Microsoft Windows programs
